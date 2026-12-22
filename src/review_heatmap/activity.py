@@ -38,6 +38,7 @@ import time
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
+    Any,
     Dict,
     List,
     Literal,
@@ -55,13 +56,16 @@ if TYPE_CHECKING:
     from anki.dbproxy import DBProxy
 
 from .errors import CollectionError
-from .libaddon.anki.configmanager import ConfigManager
 from .libaddon.debug import isDebuggingOn, logger
 from .times import daystart_epoch
 from .types import DeckId
 
 # limit max forecast to 200 years to protect against invalid due dates
 MAX_FORECAST_DAYS = 73000
+
+# UTC offsets never exceed +14 h, so a local day always starts less than this many
+# seconds before 00:00 UTC of the same calendar date
+MAX_UTC_OFFSET_SECS = 86400
 
 
 class ActivityType(Enum):
@@ -110,37 +114,96 @@ class ActivityReport(NamedTuple):
     stats: StatsReport
 
 
-class ActivityReporter:
-    def __init__(self, col: "Collection", config: ConfigManager):
-        self._col: "Collection"
-        self._db: "DBProxy"
+class ActivitySettings(NamedTuple):
+    """Immutable copy of all user settings that affect reported numbers"""
 
-        self._config: ConfigManager = config
-        self.set_collection(col)
+    limdate: Optional[int]
+    limhist: Optional[int]
+    limfcst: Optional[int]
+    limcdel: bool
+    limresched: bool
+    limdecks: Tuple[DeckId, ...]
+
+    @classmethod
+    def from_config(cls, synced_config: Dict[str, Any]) -> "ActivitySettings":
+        return cls(
+            limdate=synced_config["limdate"],
+            limhist=synced_config["limhist"],
+            limfcst=synced_config["limfcst"],
+            limcdel=synced_config["limcdel"],
+            limresched=synced_config["limresched"],
+            limdecks=tuple(synced_config["limdecks"]),
+        )
+
+
+class ActivityFingerprint(NamedTuple):
+    """Everything that can change a report other than its scope.
+
+    Two reports of the same scope and with equal fingerprints are identical.
+    """
+
+    col_created: int
+    col_mod: int
+    col_day: int
+    today: int
+    offset: int
+    settings: ActivitySettings
+
+
+class ActivityReporter:
+    """Calculates activity reports for one point in time
+
+    Instances are meant to be short-lived. The scheduling cutoff and current day
+    are read once on creation, so that they can not change midway through a
+    calculation. Neither the add-on config nor the currently selected deck are
+    accessed, which makes it safe to use this class on a background thread.
+
+    Arguments:
+        deck_id: Limit reports to this deck and its children. None to report on
+            the whole collection (minus the decks excluded in the settings).
+    """
+
+    def __init__(
+        self,
+        col: Optional["Collection"],
+        settings: ActivitySettings,
+        deck_id: Optional[DeckId] = None,
+    ):
+        if not col or not col.db:
+            raise CollectionError("Anki collection and/or database is not ready")
+
+        self._col: "Collection" = col
+        self._db: "DBProxy" = col.db
+        self._settings = settings
+        self._deck_id = deck_id
+        self._offset: int = self._get_offset()
+        self._today: int = self._get_today()
 
     # Public API
     #########################################################################
+
+    def get_fingerprint(self) -> ActivityFingerprint:
+        return ActivityFingerprint(
+            col_created=self._col.crt,
+            col_mod=self._col.mod,
+            col_day=self._col.sched.today,
+            today=self._today,
+            offset=self._offset,
+            settings=self._settings,
+        )
 
     def get_report(
         self,
         limhist: Optional[int] = None,
         limfcst: Optional[int] = None,
         activity_type: ActivityType = ActivityType.reviews,
-        current_deck_only: bool = False,
     ) -> Optional[ActivityReport]:
 
         history_start, forecast_stop = self._get_time_limits(limhist, limfcst)
 
         if activity_type == ActivityType.reviews:
-            history = self._cards_done(
-                start=history_start,
-                current_deck_only=current_deck_only,
-            )
-            forecast = self._cards_due(
-                start=self._today,
-                stop=forecast_stop,
-                current_deck_only=current_deck_only,
-            )
+            history = self._cards_done(start=history_start)
+            forecast = self._cards_due(start=self._today, stop=forecast_stop)
 
             if not history:
                 return None
@@ -152,17 +215,6 @@ class ActivityReporter:
             )
 
         return activity_report
-
-    def set_collection(self, col: "Collection"):
-        # NOTE: Binding the collection is dangerous if we ever persist ActivityReporter
-        # across profile reloads, so allow outside callers to update the collection
-        # if necessary
-
-        if not col or not col.db:
-            raise CollectionError("Anki collection and/or database is not ready")
-
-        self._col = col
-        self._db = col.db
 
     # Activity calculations
     #########################################################################
@@ -267,8 +319,7 @@ class ActivityReporter:
         except AttributeError:
             return self._col.schedVer()
 
-    @property
-    def _offset(self) -> int:
+    def _get_offset(self) -> int:
         """
         Return daily scheduling cutoff time in hours
         """
@@ -279,8 +330,7 @@ class ActivityReporter:
         start_date = datetime.datetime.fromtimestamp(self._col.crt)
         return start_date.hour
 
-    @property
-    def _today(self) -> int:
+    def _get_today(self) -> int:
         """
         Return unix epoch timestamp in seconds for today (00:00 UTC)
         """
@@ -293,7 +343,7 @@ class ActivityReporter:
         self, limhist: Optional[int] = None, limfcst: Optional[int] = None
     ) -> Tuple[Optional[int], Optional[int]]:
 
-        conf = self._config["synced"]
+        settings = self._settings
 
         history_start: Optional[int]
         forecast_stop: Optional[int]
@@ -302,13 +352,13 @@ class ActivityReporter:
             history_start = self._days_from_today(-limhist)
         else:
             history_start = self._get_conf_history_limit(
-                conf["limhist"], conf["limdate"]
+                settings.limhist, settings.limdate
             )
 
         if limfcst is not None:
             forecast_stop = self._days_from_today(limfcst)
         else:
-            forecast_stop = self._get_conf_forecast_limit(conf["limfcst"])
+            forecast_stop = self._get_conf_forecast_limit(settings.limfcst)
 
         return (history_start, forecast_stop)
 
@@ -352,7 +402,7 @@ class ActivityReporter:
     # Deck limits
     #########################################################################
 
-    def _valid_decks(self, excluded: List[DeckId]) -> List[DeckId]:
+    def _valid_decks(self, excluded: Sequence[DeckId]) -> List[DeckId]:
         deck_manager = self._col.decks
         all_excluded = []
 
@@ -367,21 +417,21 @@ class ActivityReporter:
 
         return [d["id"] for d in self._col.decks.all() if d["id"] not in all_excluded]
 
-    def _did_limit(self, current_deck_only: bool) -> str:
-        excluded_dids: List[DeckId] = self._config["synced"]["limdecks"]
-        if not current_deck_only:
+    def _did_limit(self) -> str:
+        excluded_dids = self._settings.limdecks
+        if self._deck_id is None:
             if excluded_dids:
                 dids = self._valid_decks(excluded_dids)
             else:
                 dids = [d["id"] for d in self._col.decks.all()]
         else:
-            dids = self.__get_active_deck_ids()
+            dids = self._col.decks.deck_and_child_ids(self._deck_id)
         return ids2str(dids)
 
-    def _revlog_limit(self, current_deck_only: bool) -> str:
-        excluded_dids = self._config["synced"]["limdecks"]
-        ignore_deleted = self._config["synced"]["limcdel"]
-        if not current_deck_only:
+    def _revlog_limit(self) -> str:
+        excluded_dids = self._settings.limdecks
+        ignore_deleted = self._settings.limcdel
+        if self._deck_id is None:
             if excluded_dids:
                 dids = self._valid_decks(excluded_dids)
             elif ignore_deleted:
@@ -392,24 +442,15 @@ class ActivityReporter:
             else:
                 return ""
         else:
-            dids = self.__get_active_deck_ids()
+            dids = self._col.decks.deck_and_child_ids(self._deck_id)
         return "cid IN (SELECT id FROM cards WHERE did IN %s)" % ids2str(dids)
-
-    def __get_active_deck_ids(self) -> List["DeckId"]:
-        deck_manager = self._col.decks
-        try:
-            selected_deck = deck_manager.get_current_id()
-        except AttributeError:
-            selected_deck = deck_manager.selected()
-        active_deck_ids = deck_manager.deck_and_child_ids(selected_deck)
-        return active_deck_ids
 
     # Other settings affecting included revlog entries
     #########################################################################
 
     @property
     def _ignore_rescheduled_entries(self) -> bool:
-        return self._config["synced"]["limresched"]
+        return self._settings.limresched
 
     # Database queries for user activity
     #########################################################################
@@ -418,7 +459,6 @@ class ActivityReporter:
         self,
         start: Optional[int] = None,
         stop: Optional[int] = None,
-        current_deck_only: bool = False,
     ) -> List[Sequence[int]]:
         """[summary]
 
@@ -446,7 +486,7 @@ FROM cards
 WHERE did IN {} AND queue IN (2,3)
 {}
 GROUP BY day ORDER BY day""".format(
-            self._offset, self._did_limit(current_deck_only), lim
+            self._offset, self._did_limit(), lim
         )
 
         res: List[Sequence[int]] = self._db.all(cmd, self._col.sched.today)
@@ -459,7 +499,6 @@ GROUP BY day ORDER BY day""".format(
     def _cards_done(
         self,
         start: Optional[int] = None,
-        current_deck_only: bool = False,
     ) -> List[Sequence[int]]:
         """
         start: timestamp in seconds to start reporting from
@@ -474,8 +513,11 @@ GROUP BY day ORDER BY day""".format(
 
         Grouping-by-day needs to be timezone-aware to assign the recorded
         timestamps to the correct day. For that reason we include the
-        'localtime' strftime modifier, even though it does come at a
-        performance penalty
+        'localtime' strftime modifier. As that is expensive, we first count
+        reviews per minute of UTC time and then only convert these minutes.
+        Coarser intervals would be faster still, but a few time zones changed
+        their clocks at one minute past the hour (e.g. St. John's until 2011),
+        and reviews around these times would end up on the wrong day.
 
         Returns:
             [[int, int]**]
@@ -484,24 +526,33 @@ GROUP BY day ORDER BY day""".format(
 
         lims = []
         if start is not None:
-            lims.append("day >= {}".format(start))
+            # The exact limit has to be applied to local days, below. This one
+            # just spares us from processing entries that are clearly too old.
+            earliest = start - MAX_UTC_OFFSET_SECS + offset
+            lims.append("id >= {}".format(earliest * 1000))
 
         if self._ignore_rescheduled_entries:
             lims.append("ease >= 1")
 
-        deck_limit = self._revlog_limit(current_deck_only)
+        deck_limit = self._revlog_limit()
         if deck_limit:
             lims.append(deck_limit)
 
         lim = "WHERE " + " AND ".join(lims) if lims else ""
+        day_lim = "WHERE day >= {}".format(start) if start is not None else ""
 
         cmd = """\
-SELECT CAST(STRFTIME('%s', id / 1000 - {}, 'unixepoch',
+SELECT CAST(STRFTIME('%s', minute * 60 - {offset}, 'unixepoch',
                      'localtime', 'start of day') AS int)
-AS day, COUNT()
-FROM revlog {}
+AS day, SUM(reviews)
+FROM (
+    SELECT id / 60000 AS minute, COUNT() AS reviews
+    FROM revlog {lim}
+    GROUP BY minute
+)
+{day_lim}
 GROUP BY day ORDER BY day""".format(
-            offset, lim
+            offset=offset, lim=lim, day_lim=day_lim
         )
 
         res = self._db.all(cmd)

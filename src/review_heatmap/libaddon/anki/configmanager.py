@@ -39,6 +39,7 @@ from __future__ import (absolute_import, division,
 import os
 import io
 import json
+from copy import deepcopy
 
 from anki.hooks import addHook, runHook
 
@@ -543,7 +544,7 @@ class ConfigManager(object):
         Returns:
             dict -- Dictionary of synced config values
         """
-        return dict(self._getStorageObj("synced")[self._conf_key])
+        return deepcopy(self._getStorageObj("synced")[self._conf_key])
 
     def _saveSynced(self, config: dict):
         """
@@ -565,7 +566,7 @@ class ConfigManager(object):
         Returns:
             dict -- Dictionary of profile config values
         """
-        return dict(self._getStorageObj("profile")[self._conf_key])
+        return deepcopy(self._getStorageObj("profile")[self._conf_key])
 
     def _saveProfile(self, config: dict):
         """

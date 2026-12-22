@@ -44,7 +44,7 @@ CSS_VIEW_PREFIX = "rh-view"
 
 WEB_BASE = f"/_addons/{MODULE_ADDON}/web"
 
-HTML_MAIN_ELEMENT: str = f"""
+HTML_SCRIPTS: str = f"""
 <script type="text/javascript" src="{WEB_BASE}/d3.min.js"></script>
 <script type="text/javascript" src="{WEB_BASE}/anki-review-heatmap.js"></script>
 
@@ -52,10 +52,32 @@ HTML_MAIN_ELEMENT: str = f"""
 var rhPlatform = "{PLATFORM}";
 var rhNewFinderAPI = false;
 </script>
+"""
 
-<div class="rh-container {{classes}}">
-{{content}}
+HTML_CONTAINER: str = """
+<div class="rh-container {classes}">
+{content}
 </div>
+"""
+
+# Wraps the container in views where it is replaced after the page has loaded
+HTML_SLOT: str = """
+<div id="{slot_id}">{container}</div>
+"""
+
+# Setting innerHTML does not execute scripts, so they have to be recreated. Does
+# nothing if the page the slot was a part of is no longer being shown.
+JS_UPDATE_SLOT: str = """
+(function () {{
+    const slot = document.getElementById({slot_id});
+    if (!slot) {{ return; }}
+    slot.innerHTML = {container};
+    slot.querySelectorAll("script").forEach(function (inert) {{
+        const script = document.createElement("script");
+        script.textContent = inert.textContent;
+        inert.replaceWith(script);
+    }});
+}})();
 """
 
 HTML_HEATMAP: str = f"""
@@ -112,4 +134,32 @@ HTML_STREAK: str = """
 
 HTML_INFO_NODATA: str = """
 No activity data to show (<span class="linkspan" onclick='pycmd("revhm_opts");'>options</span>).
+"""
+
+# Placeholders shown while there is no data yet. These need to take up the same
+# space as the elements they stand in for.
+
+HTML_HEATMAP_PLACEHOLDER: str = """
+<div class="heatmap" style="visibility: hidden;">
+    <div class="heatmap-controls">
+        <div class="aligncenter"><div class="hm-btn"><img height="10px" /></div></div>
+        <div style="clear: both;">&nbsp;</div>
+    </div>
+    <div style="height: {height}px;"></div>
+</div>
+"""
+
+# (uses typical values, so that lines wrap in the same way)
+_HTML_STREAK_TYPICAL: str = HTML_STREAK.format(
+    class_activity_daily_avg="",
+    text_activity_daily_avg="100 cards",
+    class_pct_days_active="",
+    text_pct_days_active="100",
+    class_streak_max="",
+    text_streak_max="100 days",
+    class_streak_cur="",
+    text_streak_cur="100 days",
+)
+HTML_STREAK_PLACEHOLDER: str = f"""
+<div style="visibility: hidden;">{_HTML_STREAK_TYPICAL}</div>
 """

@@ -78,7 +78,9 @@ class DeckBrowserInjector(HeatmapInjector):
     def on_deckbrowser_will_render_content(
         self, deck_browser: DeckBrowser, content: "DeckBrowserContent"
     ):
-        heatmap_html = self._controller.render_for_view(self._view)
+        heatmap_html = self._controller.render_slot_for_view(
+            self._view, web=deck_browser.web
+        )
         content.stats += heatmap_html
 
 
@@ -109,8 +111,8 @@ class OverviewInjector(HeatmapInjector):
     def overview_will_render_content(
         self, overview: Overview, content: "OverviewContent"
     ):
-        heatmap_html = self._controller.render_for_view(
-            self._view, current_deck_only=True
+        heatmap_html = self._controller.render_slot_for_view(
+            self._view, web=overview.web, current_deck_only=True
         )
         content.table += heatmap_html
 
