@@ -22,6 +22,15 @@ If you are on an earlier Anki release there is no need to worry: Copying the Ank
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Anki freezing while the heatmap is being calculated on the main screen and in deck overviews. The calculation now happens in the background, with the last known heatmap being shown in the meantime
+- Fixed settings of the first opened profile being applied to other profiles after switching between them
+
+### Changed
+
+- Sped up the calculation of review activity
+
 ## [1.0.1] - 2022-05-24
 
 ### [Download](https://ankiweb.net/shared/info/1771074083)

@@ -37,9 +37,7 @@ import json
 from enum import Enum
 from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Tuple
 
-from aqt.main import AnkiQt
-
-from .activity import ActivityReport, ActivityReporter, StatsEntry, StatsType
+from .activity import ActivityReport, StatsEntry, StatsType
 from .config import heatmap_modes
 from .libaddon.platform import PLATFORM
 from .web_content import (
@@ -49,10 +47,12 @@ from .web_content import (
     CSS_PLATFORM_PREFIX,
     CSS_THEME_PREFIX,
     CSS_VIEW_PREFIX,
+    HTML_CONTAINER,
     HTML_HEATMAP,
+    HTML_HEATMAP_PLACEHOLDER,
     HTML_INFO_NODATA,
-    HTML_MAIN_ELEMENT,
     HTML_STREAK,
+    HTML_STREAK_PLACEHOLDER,
 )
 
 if TYPE_CHECKING:
@@ -75,14 +75,8 @@ class _StatsVisual(NamedTuple):
     unit: Optional[str]
 
 
-class _RenderCache(NamedTuple):
-    html: str
-    arguments: Tuple[HeatmapView, Optional[int], Optional[int], bool]
-    deck: int
-    col_mod: int
-
-
 class HeatmapRenderer:
+    """Turns activity reports into HTML. Does not access the collection."""
 
     _css_colors: Tuple[str, str, str, str, str, str, str, str, str, str, str] = (
         "rh-col0",
@@ -127,87 +121,53 @@ class HeatmapRenderer:
         4.0,
     )
 
-    def __init__(self, mw: AnkiQt, reporter: ActivityReporter, config: "ConfigManager"):
-        self._mw: AnkiQt = mw
-        self._config: "ConfigManager" = config
-        self._reporter: ActivityReporter = reporter
-        self._render_cache: Optional[_RenderCache] = None
+    # Height of the calendar drawn by cal-heatmap
+    _heatmap_height: int = 109
 
-    # TODO: Consider caching on the render-level
+    def __init__(self, config: "ConfigManager"):
+        self._config: "ConfigManager" = config
 
     def render(
         self,
         view: HeatmapView,
-        limhist: Optional[int] = None,
-        limfcst: Optional[int] = None,
+        report: Optional[ActivityReport],
         current_deck_only: bool = False,
     ) -> str:
-        if self._render_cache and self._cache_still_valid(
-            view, limhist, limfcst, current_deck_only
-        ):
-            return self._render_cache.html
-
-        prefs = self._config["profile"]
-
-        report = self._reporter.get_report(
-            limhist=limhist, limfcst=limfcst, current_deck_only=current_deck_only
-        )
         if report is None:
-            return HTML_MAIN_ELEMENT.format(content=HTML_INFO_NODATA, classes="")
+            return HTML_CONTAINER.format(content=HTML_INFO_NODATA, classes="")
 
         dynamic_legend = self._dynamic_legend(report.stats.activity_daily_avg.value)
         stats_legend = self._stats_legend(dynamic_legend)
         heatmap_legend = self._heatmap_legend(dynamic_legend)
 
+        return self._compose(
+            view,
+            heatmap=self._generate_heatmap_elm(
+                report, heatmap_legend, current_deck_only
+            ),
+            stats=self._generate_stats_elm(report, stats_legend),
+        )
+
+    def render_placeholder(self, view: HeatmapView) -> str:
+        return self._compose(
+            view,
+            heatmap=HTML_HEATMAP_PLACEHOLDER.format(height=self._heatmap_height),
+            stats=HTML_STREAK_PLACEHOLDER,
+        )
+
+    def _compose(self, view: HeatmapView, heatmap: str, stats: str) -> str:
+        prefs = self._config["profile"]
         classes = self._get_css_classes(view)
 
-        if prefs["display"][view.name]:
-            heatmap = self._generate_heatmap_elm(
-                report, heatmap_legend, current_deck_only
-            )
-        else:
+        if not prefs["display"][view.name]:
             heatmap = ""
             classes.append(CSS_DISABLE_HEATMAP)
 
-        if prefs["display"][view.name] or prefs["statsvis"]:
-            stats = self._generate_stats_elm(report, stats_legend)
-        else:
-            stats = ""
-            classes.append(CSS_DISABLE_STATS)
+            if not prefs["statsvis"]:
+                stats = ""
+                classes.append(CSS_DISABLE_STATS)
 
-        if not current_deck_only:
-            self._save_current_perf(report)
-
-        render = HTML_MAIN_ELEMENT.format(
-            content=heatmap + stats, classes=" ".join(classes)
-        )
-
-        self._render_cache = _RenderCache(
-            html=render,
-            arguments=(view, limhist, limfcst, current_deck_only),
-            deck=self._mw.col.decks.current(),
-            col_mod=self._mw.col.mod,
-        )
-
-        return render
-
-    def set_activity_reporter(self, reporter: ActivityReporter):
-        self._reporter = reporter
-
-    def invalidate_cache(self):
-        self._render_cache = None
-
-    def _cache_still_valid(self, view, limhist, limfcst, current_deck_only) -> bool:
-        # FIXME: for 2.1.28+
-        cache = self._render_cache
-        if not cache:
-            return False
-        col_unchanged = self._mw.col.mod == cache.col_mod  # type: ignore
-        return (
-            col_unchanged
-            and (view, limhist, limfcst, current_deck_only) == cache.arguments  # type: ignore
-            and (not current_deck_only or cache.deck == self._mw.col.decks.current())
-        )
+        return HTML_CONTAINER.format(content=heatmap + stats, classes=" ".join(classes))
 
     def _get_css_classes(self, view: HeatmapView) -> List[str]:
         conf = self._config["synced"]
@@ -291,16 +251,3 @@ class HeatmapRenderer:
     @staticmethod
     def _maybe_pluralize(count: float, term: str) -> str:
         return "{} {}{}".format(str(count), term, "s" if abs(count) > 1 else "")
-
-    def _save_current_perf(self, activity_report: ActivityReport):
-        """
-        Store current performance in mw object
-
-        TODO: Make data like this available through a proper API
-
-        Just a quick hack that allows us to assess user performance from
-        other distant parts of the code / other add-ons
-        """
-        self._mw._hmStreakMax = activity_report.stats.streak_max.value  # type: ignore
-        self._mw._hmStreakCur = activity_report.stats.streak_cur.value  # type: ignore
-        self._mw._hmActivityDailyAvg = activity_report.stats.activity_daily_avg.value  # type: ignore
